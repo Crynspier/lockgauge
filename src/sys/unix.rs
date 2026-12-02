@@ -662,6 +662,7 @@ pub fn hard_kill_pid(pid: u32) -> Result<(), SysError> {
     }
 }
 
+#[allow(clippy::unnecessary_cast)]
 pub fn check_free_space_bytes(dir: &Path) -> Result<u64, SysError> {
     let cp = c_path(dir)?;
     let mut sv = StatVfs::default();

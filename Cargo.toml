@@ -5,7 +5,6 @@ edition = "2024"
 description = "Zero-dependency cross-OS & cross-boundary file-locking diagnostic probe and compatibility matrix generator"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Crynspier/lockgauge"
-homepage = "https://github.com/Crynspier/lockgauge"
 readme = "README.md"
 keywords = ["filesystem", "locking", "flock", "fcntl", "diagnostics"]
 categories = ["command-line-utilities", "development-tools::debugging", "filesystem"]
