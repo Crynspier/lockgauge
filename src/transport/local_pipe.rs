@@ -1,7 +1,8 @@
 //! Transport 1: Self-spawning local worker over stdin/stdout pipes,
-//! guarded by Windows Job Objects / Linux PR_SET_PDEATHSIG and per-command timeouts.
+//! guarded by Windows Job Objects / Linux PR_SET_PDEATHSIG, bounded 4 KiB line reads,
+//! and `@seq`-aware timeout recovery.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -9,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::sys::ProcessGroupGuard;
-use crate::transport::{RpcError, WorkerClient};
+use crate::transport::{MAX_RPC_LINE_BYTES, RpcError, WorkerClient, read_line_bounded};
 
 pub struct LocalPipeClient {
     _guard: Option<ProcessGroupGuard>,
@@ -54,13 +55,12 @@ impl LocalPipeClient {
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) => {
+                match read_line_bounded(&mut reader, MAX_RPC_LINE_BYTES) {
+                    Ok(None) => {
                         let _ = tx.send(Err("worker closed stdout".to_string()));
                         break;
                     }
-                    Ok(_) => {
+                    Ok(Some(line)) => {
                         if tx.send(Ok(line)).is_err() {
                             break;
                         }
@@ -87,13 +87,17 @@ impl WorkerClient for LocalPipeClient {
         writeln!(self.stdin, "{cmd}")
             .and_then(|()| self.stdin.flush())
             .map_err(|e| RpcError::Transport(format!("write to local worker failed: {e}")))?;
+        self.recv_next(timeout)
+    }
 
+    fn recv_next(&mut self, timeout: Duration) -> Result<String, RpcError> {
         match self.rx.recv_timeout(timeout) {
             Ok(Ok(line)) => Ok(line),
             Ok(Err(e)) => Err(RpcError::Transport(e)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(RpcError::Timeout(format!("command '{cmd}' exceeded {}ms", timeout.as_millis())))
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RpcError::Timeout(format!(
+                "local worker reply exceeded {}ms",
+                timeout.as_millis()
+            ))),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(RpcError::Transport("local worker disconnected".into()))
             }

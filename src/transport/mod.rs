@@ -9,13 +9,49 @@ pub mod exec_bridge;
 pub mod file_rendezvous;
 pub mod local_pipe;
 
-use std::time::Duration;
+use std::io::{BufRead, Read};
+use std::time::{Duration, Instant};
 
 use crate::crypto;
 use crate::sys::{LockApi, LockErrKind, LockMode, LockRange, ShareMode, SysError};
 
 pub const PROTOCOL_VERSION: &str = "1";
 pub const MAX_RPC_LINE_BYTES: usize = 4096;
+
+/// Reads at most `max_bytes` until `\n` from any `BufRead`, preventing unbounded memory growth
+/// from hostile TCP peers or noisy remote `--exec` stdout streams.
+pub fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, std::io::Error> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes || (!line.ends_with('\n') && line.len() == max_bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("RPC line exceeded {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(Some(line))
+}
+
+/// Splits an optional leading `@<seq>` tag from an RPC line, returning `(Some(seq), body)` or `(None, line)`.
+pub fn split_seq_tag(line: &str) -> (Option<u64>, &str) {
+    let trimmed = line.trim();
+    if let Some(after_at) = trimmed.strip_prefix('@')
+        && let Some((num_s, rest)) = after_at.split_once(' ')
+        && let Ok(seq) = num_s.parse::<u64>()
+    {
+        return (Some(seq), rest.trim_start());
+    }
+    (None, trimmed)
+}
 
 #[derive(Clone, Debug)]
 pub struct PeerInfo {
@@ -45,6 +81,13 @@ impl std::fmt::Display for RpcError {
 
 pub trait WorkerClient: Send {
     fn raw_command(&mut self, cmd: &str, timeout: Duration) -> Result<String, RpcError>;
+
+    /// Reads an additional reply line without sending a new command.
+    /// Allows `RpcSession` to discard late replies from earlier timed-out commands.
+    fn recv_next(&mut self, _timeout: Duration) -> Result<String, RpcError> {
+        Err(RpcError::Timeout("no additional reply available".into()))
+    }
+
     fn shutdown(&mut self);
 }
 
@@ -52,6 +95,7 @@ pub trait WorkerClient: Send {
 pub struct RpcSession {
     client: Box<dyn WorkerClient>,
     default_timeout: Duration,
+    next_seq: u64,
 }
 
 impl RpcSession {
@@ -59,6 +103,7 @@ impl RpcSession {
         Self {
             client,
             default_timeout,
+            next_seq: 1,
         }
     }
 
@@ -293,13 +338,47 @@ impl RpcSession {
     }
 
     pub fn shutdown(mut self) {
-        let _ = self.client.raw_command("EXIT", Duration::from_millis(500));
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let _ = self
+            .client
+            .raw_command(&format!("@{seq} EXIT"), Duration::from_millis(500));
         self.client.shutdown();
     }
 
     fn send_ok(&mut self, cmd: &str, timeout: Duration) -> Result<String, RpcError> {
-        let line = self.client.raw_command(cmd, timeout)?;
-        parse_rpc_reply(&line)
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let tagged = format!("@{seq} {cmd}");
+        let deadline = Instant::now() + timeout;
+
+        let mut line = self.client.raw_command(&tagged, timeout)?;
+        loop {
+            match split_seq_tag(&line) {
+                (Some(reply_seq), body) if reply_seq == seq => {
+                    return parse_rpc_reply(body);
+                }
+                (Some(reply_seq), _) if reply_seq < seq => {
+                    // Late reply from an earlier timed-out command: discard and read next line.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(RpcError::Timeout(format!(
+                            "command '@{seq} {cmd}' timed out while draining stale reply @{reply_seq}"
+                        )));
+                    }
+                    line = self.client.recv_next(remaining)?;
+                }
+                (Some(reply_seq), _) => {
+                    return Err(RpcError::Protocol(format!(
+                        "unexpected future reply sequence @{reply_seq} (expected @{seq})"
+                    )));
+                }
+                (None, body) => {
+                    // Untagged reply (e.g. legacy peer or mock fault-injection worker).
+                    return parse_rpc_reply(body);
+                }
+            }
+        }
     }
 }
 

@@ -2,7 +2,8 @@
 //! Coordinates two peers purely through atomic `rename()` mailbox files inside the shared mount
 //! when TCP ports and SSH/exec bridges are blocked by firewalls.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,6 +12,16 @@ use crate::crypto;
 use crate::sys;
 use crate::transport::{RpcError, WorkerClient};
 use crate::worker::WorkerEngine;
+
+fn write_and_sync(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
+}
 
 pub struct FileRendezvousClient {
     channel_dir: PathBuf,
@@ -25,6 +36,18 @@ impl FileRendezvousClient {
         let channel_dir = shared_dir.join(format!(".lockgauge-rdv-{session_id}"));
         fs::create_dir_all(&channel_dir)
             .map_err(|e| RpcError::Transport(format!("create rendezvous dir: {e}")))?;
+
+        // Purge any stale response/tmp mailbox files left behind by a previously aborted session.
+        if let Ok(entries) = fs::read_dir(&channel_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("res_") || s.ends_with(".tmp") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
         Ok(Self {
             channel_dir,
             token: token.to_string(),
@@ -65,8 +88,8 @@ impl WorkerClient for FileRendezvousClient {
         let res_msg = self.channel_dir.join(format!("res_{seq:06}.msg"));
 
         let signed = self.sign_envelope("REQ", seq, cmd);
-        fs::write(&req_tmp, signed.as_bytes())
-            .map_err(|e| RpcError::Transport(format!("write req tmp: {e}")))?;
+        write_and_sync(&req_tmp, signed.as_bytes())
+            .map_err(|e| RpcError::Transport(format!("write/sync req tmp: {e}")))?;
         sys::atomic_rename(&req_tmp, &req_msg)
             .map_err(|e| RpcError::Transport(format!("atomic rename req: {e}")))?;
 
@@ -153,7 +176,7 @@ pub fn run_file_rendezvous_worker(
             ));
             let res_tmp = channel_dir.join(format!("res_{seq:06}.tmp"));
             let res_msg = channel_dir.join(format!("res_{seq:06}.msg"));
-            let _ = fs::write(&res_tmp, format!("{res_mac} {reply}"));
+            let _ = write_and_sync(&res_tmp, format!("{res_mac} {reply}").as_bytes());
             let _ = sys::atomic_rename(&res_tmp, &res_msg);
             seq += 1;
             if should_exit {

@@ -361,6 +361,7 @@ fn probe_unlink_while_locked(ctx: &mut ProbeContext<'_>) -> ProbeResult {
         return c_err("lifecycle.unlink_while_locked", "Unlink-While-Locked Split-Brain Race", &api_label, t0, e.to_string());
     }
 
+    let holder_id = holder.file_id().ok();
     let unlink_res = ctx.ws.unlink_slot(slot);
     match unlink_res {
         Err(e) => {
@@ -381,17 +382,39 @@ fn probe_unlink_while_locked(ctx: &mut ProbeContext<'_>) -> ProbeResult {
         Ok(()) => {
             // Try opening/creating same path from peer while holder still holds lock on old inode!
             let peer_open = ctx.rpc.open_slot(slot, true, false, ShareMode::ALL, None);
-            let split_brain = match peer_open {
-                Ok((rfd, _, _)) => ctx
-                    .rpc
-                    .lock(rfd, ctx.remote_api, LockMode::Exclusive, range, false)
-                    .is_ok(),
-                Err(_) => false, // Windows delete-pending rejects new opens with ACCESS_DENIED!
+            let (peer_locked, same_inode) = match peer_open {
+                Ok((rfd, p_dev, p_ino)) => {
+                    let locked = ctx
+                        .rpc
+                        .lock(rfd, ctx.remote_api, LockMode::Exclusive, range, false)
+                        .is_ok();
+                    let same = holder_id.is_some_and(|(h_dev, h_ino)| {
+                        h_ino != 0 && h_dev == p_dev && h_ino == p_ino
+                    });
+                    (locked, same)
+                }
+                Err(_) => (false, false), // Windows delete-pending rejects new opens with ACCESS_DENIED!
             };
             ctx.reset_peer();
             drop(holder);
 
-            if split_brain {
+            if peer_locked && same_inode {
+                ProbeResult {
+                    id: "lifecycle.unlink_while_locked".into(),
+                    category: "C".into(),
+                    title: "Unlink-While-Locked Split-Brain Race".into(),
+                    api: api_label,
+                    observed: Observed::Allowed,
+                    verdict: Verdict::BrokenDangerous,
+                    latency_us: t0.elapsed().as_micros() as u64,
+                    raw_error: None,
+                    summary: "CRITICAL: Peer acquired EX lock on the SAME inode despite holder's EX lock (broken no-op lock)!".into(),
+                    metrics: vec![
+                        ("split_brain_possible".into(), JsonValue::Bool(true)),
+                        ("same_inode".into(), JsonValue::Bool(true)),
+                    ],
+                }
+            } else if peer_locked {
                 ProbeResult {
                     id: "lifecycle.unlink_while_locked".into(),
                     category: "C".into(),
@@ -401,8 +424,11 @@ fn probe_unlink_while_locked(ctx: &mut ProbeContext<'_>) -> ProbeResult {
                     verdict: Verdict::SemanticInfo,
                     latency_us: t0.elapsed().as_micros() as u64,
                     raw_error: None,
-                    summary: "Unlink while locked allowed; peer created a new file at the same path and ALSO holds EX (never unlink lockfiles on unlock!).".into(),
-                    metrics: vec![("split_brain_possible".into(), JsonValue::Bool(true))],
+                    summary: "Unlink while locked allowed; peer created a distinct new file at the same path and ALSO holds EX (never unlink lockfiles on unlock!).".into(),
+                    metrics: vec![
+                        ("split_brain_possible".into(), JsonValue::Bool(true)),
+                        ("same_inode".into(), JsonValue::Bool(false)),
+                    ],
                 }
             } else {
                 ProbeResult {

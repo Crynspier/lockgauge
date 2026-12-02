@@ -59,8 +59,12 @@ fn probe_lock_handoff_cache_coherence(ctx: &mut ProbeContext<'_>) -> ProbeResult
             || holder.write_at(0, &magic_a.to_le_bytes(), do_fsync).is_err()
             || holder.unlock(ctx.local_api, range).is_err()
         {
-            coherent_with_fsync = false;
-            break;
+            if do_fsync {
+                coherent_with_fsync = false;
+            } else {
+                coherent_no_fsync = false;
+            }
+            continue;
         }
 
         let peer_ok = (|| -> Result<bool, RpcError> {

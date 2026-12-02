@@ -419,7 +419,7 @@ fn probe_blocking_wakeup(ctx: &mut ProbeContext<'_>) -> ProbeResult {
         Ok(Ok(total_ms)) => {
             let post_release_ms = release_instant.elapsed().as_millis() as u64;
             let deadlock_status = check_posix_deadlock(ctx, slot);
-            let mut metrics = vec![
+            let metrics = vec![
                 ("total_wait_ms".into(), JsonValue::Int(total_ms as i64)),
                 (
                     "wakeup_after_unlock_ms".into(),
@@ -430,7 +430,6 @@ fn probe_blocking_wakeup(ctx: &mut ProbeContext<'_>) -> ProbeResult {
                     JsonValue::str_val(&deadlock_status),
                 ),
             ];
-            let _ = &mut metrics;
             ProbeResult {
                 id: "core.blocking_wakeup_and_deadlock".into(),
                 category: "A".into(),

@@ -2,7 +2,7 @@
 //! Operates strictly on numeric slot IDs (`0..31`) inside a confined `.lockgauge-<runid>/` directory.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -12,7 +12,9 @@ use crate::sys::{
     self, LockApi, LockErrKind, LockMode, LockRange, NativeFile, OpenFlags, ShareMode, SharedMmap,
     SysError,
 };
-use crate::transport::{MAX_RPC_LINE_BYTES, format_err_reply};
+use crate::transport::{
+    MAX_RPC_LINE_BYTES, format_err_reply, read_line_bounded, split_seq_tag,
+};
 use crate::workspace::ProbeWorkspace;
 
 pub struct WorkerEngine {
@@ -61,17 +63,31 @@ impl WorkerEngine {
         })
     }
 
-    /// Processes a single RPC command line. Returns `(reply_line, should_exit)`.
+    /// Processes a single RPC command line (with optional `@<seq>` tag). Returns `(reply_line, should_exit)`.
     pub fn handle_line(&mut self, raw_line: &str) -> (String, bool) {
-        let line = raw_line.trim();
-        if line.is_empty() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
             return ("OK".to_string(), false);
         }
-        if line.len() > MAX_RPC_LINE_BYTES {
+        if trimmed.len() > MAX_RPC_LINE_BYTES {
             return (
                 format_err_reply(&SysError::new(LockErrKind::Other, 0, "RPC line too long")),
                 false,
             );
+        }
+
+        let (seq_tag, line) = split_seq_tag(trimmed);
+        let (reply, should_exit) = self.dispatch_untagged(line);
+        let framed = match seq_tag {
+            Some(seq) => format!("@{seq} {reply}"),
+            None => reply,
+        };
+        (framed, should_exit)
+    }
+
+    fn dispatch_untagged(&mut self, line: &str) -> (String, bool) {
+        if line.is_empty() {
+            return ("OK".to_string(), false);
         }
 
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -461,8 +477,7 @@ impl WorkerEngine {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let res = reader.read_line(&mut line).map(|_| line);
+            let res = read_line_bounded(&mut reader, 256).map(|opt| opt.unwrap_or_default());
             let _ = tx.send(res);
         });
 
@@ -566,11 +581,17 @@ pub fn run_stdio_worker(dir: &Path, is_already_workspace: bool) -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let reader = BufReader::new(stdin.lock());
+    let mut reader = BufReader::new(stdin.lock());
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
+    loop {
+        let line = match read_line_bounded(&mut reader, MAX_RPC_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = writeln!(out, "ERR OTHER 0 {e}");
+                let _ = out.flush();
+                break;
+            }
         };
         let (reply, should_exit) = engine.handle_line(&line);
         if writeln!(out, "{reply}").is_err() || out.flush().is_err() {

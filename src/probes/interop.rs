@@ -128,6 +128,7 @@ fn probe_win_share_mode_vs_lockfileex(ctx: &mut ProbeContext<'_>) -> ProbeResult
     ctx.reset_peer();
     drop(holder);
 
+    let peer_is_windows = ctx.peer_info.os == "windows";
     match open_res {
         Err(RpcError::RemoteSys(e)) if e.kind == LockErrKind::SharingViolation => ProbeResult {
             id: "interop.win_share_mode_vs_lockfileex".into(),
@@ -141,6 +142,26 @@ fn probe_win_share_mode_vs_lockfileex(ctx: &mut ProbeContext<'_>) -> ProbeResult
             summary: "dwShareMode=0 cleanly produced ERROR_SHARING_VIOLATION (32), distinct from LockFileEx ERROR_LOCK_VIOLATION (33).".into(),
             metrics: vec![("raw_win_err".into(), JsonValue::Int(e.raw_code as i64))],
         },
+        Err(RpcError::RemoteSys(e))
+            if !peer_is_windows
+                && matches!(e.kind, LockErrKind::AccessDenied | LockErrKind::WouldBlock) =>
+        {
+            ProbeResult {
+                id: "interop.win_share_mode_vs_lockfileex".into(),
+                category: "D".into(),
+                title: "Windows Share-Mode vs LockFileEx Separation".into(),
+                api: "CreateFileW(dwShareMode=0)".into(),
+                observed: Observed::Blocked,
+                verdict: Verdict::Pass,
+                latency_us: t0.elapsed().as_micros() as u64,
+                raw_error: Some(e.to_string()),
+                summary: format!(
+                    "Windows dwShareMode=0 blocked non-Windows peer ({}) cleanly across the mount boundary.",
+                    e.kind.as_str()
+                ),
+                metrics: vec![("raw_peer_err".into(), JsonValue::Int(e.raw_code as i64))],
+            }
+        }
         Ok(_) => ProbeResult {
             id: "interop.win_share_mode_vs_lockfileex".into(),
             category: "D".into(),

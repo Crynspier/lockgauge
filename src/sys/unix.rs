@@ -642,6 +642,14 @@ pub fn fork_lock_probe(path: &Path, api: LockApi) -> Result<ForkOutcome, SysErro
     unsafe { waitpid(pid, &mut status, 0) };
     drop(cp);
     drop(f);
+    if (status & 0x7f) != 0 {
+        let sig = status & 0x7f;
+        return Err(SysError::new(
+            LockErrKind::Other,
+            sig,
+            format!("fork probe child killed by signal {sig}"),
+        ));
+    }
     let exit_code = (status >> 8) & 0xff;
     match exit_code {
         20 => Ok(ForkOutcome::ChildInheritedLock),

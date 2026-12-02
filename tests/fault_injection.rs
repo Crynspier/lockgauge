@@ -11,7 +11,7 @@ use lockgauge::cli::{EXIT_INCONCLUSIVE, EXIT_POLICY_FAIL, evaluate_check_exit_co
 use lockgauge::crypto;
 use lockgauge::probes::{Observed, RunOptions, Verdict};
 use lockgauge::profiles::ProfileStatus;
-use lockgauge::transport::{RpcError, RpcSession, WorkerClient};
+use lockgauge::transport::{RpcError, RpcSession, WorkerClient, split_seq_tag};
 use lockgauge::worker::WorkerEngine;
 
 fn make_temp_dir(tag: &str) -> PathBuf {
@@ -29,8 +29,12 @@ struct NoOpLockWorker {
 
 impl WorkerClient for NoOpLockWorker {
     fn raw_command(&mut self, cmd: &str, _timeout: Duration) -> Result<String, RpcError> {
-        if cmd.starts_with("LOCK ") {
-            return Ok("OK".to_string());
+        let (seq, body) = split_seq_tag(cmd);
+        if body.starts_with("LOCK ") {
+            return Ok(match seq {
+                Some(s) => format!("@{s} OK"),
+                None => "OK".to_string(),
+            });
         }
         let (reply, _) = self.engine.handle_line(cmd);
         Ok(reply)
@@ -94,8 +98,12 @@ struct StaleCacheWorker {
 
 impl WorkerClient for StaleCacheWorker {
     fn raw_command(&mut self, cmd: &str, _timeout: Duration) -> Result<String, RpcError> {
-        if cmd.starts_with("READ ") {
-            return Ok("OK 0000000000000000".to_string());
+        let (seq, body) = split_seq_tag(cmd);
+        if body.starts_with("READ ") {
+            return Ok(match seq {
+                Some(s) => format!("@{s} OK 0000000000000000"),
+                None => "OK 0000000000000000".to_string(),
+            });
         }
         let (reply, _) = self.engine.handle_line(cmd);
         Ok(reply)
@@ -164,4 +172,55 @@ fn fault_injection_timeout_returns_inconclusive_exit_code() {
     let code = evaluate_check_exit_code(&report, Some("sqlite-rollback"), &[], false);
     assert_eq!(code, EXIT_INCONCLUSIVE);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Simulates a worker that times out on command #1 and delivers command #1's late reply
+/// right ahead of command #2's reply — proving `@seq` framing prevents protocol desync.
+struct LateReplyMockWorker {
+    queued: std::collections::VecDeque<String>,
+    timed_out_first: bool,
+}
+
+impl WorkerClient for LateReplyMockWorker {
+    fn raw_command(&mut self, cmd: &str, _timeout: Duration) -> Result<String, RpcError> {
+        let (seq, body) = split_seq_tag(cmd);
+        let seq = seq.expect("RpcSession must send @seq tag");
+        if !self.timed_out_first {
+            self.timed_out_first = true;
+            // Queue the stale reply to arrive on the NEXT read!
+            self.queued.push_back(format!("@{seq} OK STALE_REPLY"));
+            return Err(RpcError::Timeout("simulated slow blocking syscall".into()));
+        }
+        let reply = if body == "PING" {
+            format!("@{seq} OK PONG")
+        } else {
+            format!("@{seq} OK")
+        };
+        self.queued.push_back(reply);
+        Ok(self.queued.pop_front().unwrap())
+    }
+
+    fn recv_next(&mut self, _timeout: Duration) -> Result<String, RpcError> {
+        self.queued
+            .pop_front()
+            .ok_or_else(|| RpcError::Timeout("empty queue".into()))
+    }
+
+    fn shutdown(&mut self) {}
+}
+
+#[test]
+fn fault_injection_rpc_recovers_after_timeout_stale_reply() {
+    let mock = LateReplyMockWorker {
+        queued: std::collections::VecDeque::new(),
+        timed_out_first: false,
+    };
+    let mut rpc = RpcSession::new(Box::new(mock), Duration::from_secs(2));
+
+    // Command 1 times out, leaving "@1 OK STALE_REPLY" queued in the transport.
+    assert!(matches!(rpc.ping(), Err(RpcError::Timeout(_))));
+
+    // Command 2 MUST discard "@1 OK STALE_REPLY" and cleanly receive "@2 OK PONG"!
+    rpc.ping()
+        .expect("RpcSession should drain stale @1 reply and stay synchronized on @2");
 }

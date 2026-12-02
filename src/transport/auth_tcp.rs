@@ -2,40 +2,19 @@
 //! HMAC-SHA256 challenge-response authentication, connect timeout, bounded line reads
 //! (anti-OOM DoS), auth failure backoff, and default `127.0.0.1` bind.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
 use crate::crypto;
-use crate::transport::{MAX_RPC_LINE_BYTES, PROTOCOL_VERSION, RpcError, WorkerClient};
+use crate::transport::{
+    MAX_RPC_LINE_BYTES, PROTOCOL_VERSION, RpcError, WorkerClient, read_line_bounded,
+};
 use crate::worker::WorkerEngine;
 
 const AUTH_FAIL_BACKOFF: Duration = Duration::from_millis(250);
-
-/// Reads at most `max_bytes` from `reader` until `\n`, preventing unbounded memory allocation
-/// from adversarial peers that omit newline terminators.
-fn read_line_bounded(
-    reader: &mut BufReader<TcpStream>,
-    max_bytes: usize,
-) -> Result<Option<String>, std::io::Error> {
-    let mut line = String::new();
-    let n = reader
-        .by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if line.len() > max_bytes || (!line.ends_with('\n') && line.len() == max_bytes) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("RPC line exceeded {max_bytes}-byte limit"),
-        ));
-    }
-    Ok(Some(line))
-}
 
 pub struct AuthTcpClient {
     reader: BufReader<TcpStream>,
@@ -102,13 +81,17 @@ impl AuthTcpClient {
 
 impl WorkerClient for AuthTcpClient {
     fn raw_command(&mut self, cmd: &str, timeout: Duration) -> Result<String, RpcError> {
-        let _ = self.reader.get_ref().set_read_timeout(Some(timeout));
         let _ = self.writer.set_write_timeout(Some(timeout));
 
         writeln!(self.writer, "{cmd}")
             .and_then(|()| self.writer.flush())
             .map_err(|e| RpcError::Transport(format!("TCP write failed: {e}")))?;
 
+        self.recv_next(timeout)
+    }
+
+    fn recv_next(&mut self, timeout: Duration) -> Result<String, RpcError> {
+        let _ = self.reader.get_ref().set_read_timeout(Some(timeout));
         match read_line_bounded(&mut self.reader, MAX_RPC_LINE_BYTES) {
             Ok(None) => Err(RpcError::Transport("TCP peer closed connection".into())),
             Ok(Some(line)) => Ok(line),
@@ -119,7 +102,7 @@ impl WorkerClient for AuthTcpClient {
                 ) =>
             {
                 Err(RpcError::Timeout(format!(
-                    "TCP command '{cmd}' timed out after {}ms",
+                    "TCP reply timed out after {}ms",
                     timeout.as_millis()
                 )))
             }

@@ -143,6 +143,32 @@ pub fn diff_reports(base: &JsonValue, target: &JsonValue) -> DiffSummary {
         out.push_str("  (identical across all workload profiles)\n");
     }
 
+    // Compare lock acquisition p95 latency when both reports include `cross.latency_percentiles`.
+    let extract_p95 = |v: &JsonValue| -> Option<i64> {
+        v.get("probes")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("id").and_then(JsonValue::as_str) == Some("cross.latency_percentiles"))?
+            .get("metrics")?
+            .get("p95_us")?
+            .as_i64()
+    };
+    if let (Some(b_p95), Some(t_p95)) = (extract_p95(base), extract_p95(target)) {
+        out.push_str("\nLatency Delta (p95):\n");
+        let threshold = b_p95.max(1).saturating_mul(10);
+        if t_p95 >= 1_000 && t_p95 >= threshold {
+            changes += 1;
+            regressions += 1;
+            out.push_str(&format!(
+                "  [REGRESSION]  lock p95 latency {b_p95}us -> {t_p95}us (>=10x slower & >=1ms)\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "  [INFO]        lock p95 latency {b_p95}us -> {t_p95}us\n"
+            ));
+        }
+    }
+
     out.push_str(&format!(
         "\nSummary: {changes} change(s), {regressions} regression(s), {improvements} improvement(s).\n"
     ));

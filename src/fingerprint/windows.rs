@@ -110,10 +110,8 @@ pub fn collect(dir: &Path) -> EnvFingerprint {
         lock_opts.push("remote_drive".to_string());
     }
 
-    let virt_hint = if dir
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .starts_with("\\\\wsl")
+    let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+    let virt_hint = if dir_lower.starts_with("\\\\wsl") || dir_lower.starts_with("\\\\?\\unc\\wsl")
     {
         "wsl2_unc".to_string()
     } else if std::env::var_os("CONTAINER").is_some() {

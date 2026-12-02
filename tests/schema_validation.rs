@@ -135,3 +135,41 @@ fn diff_detects_regressions_and_html_escapes_script_injection() {
         "XSS payload was not neutralized in inline JSON"
     );
 }
+
+#[test]
+fn diff_detects_severe_p95_latency_regression_without_microsecond_noise() {
+    let make = |p95: i64| {
+        JsonValue::obj(vec![
+            (
+                "environment",
+                JsonValue::obj(vec![
+                    ("os", JsonValue::str_val("linux")),
+                    ("fs_type", JsonValue::str_val("ext4")),
+                    ("protocol_dialect", JsonValue::str_val("linux_ext4")),
+                ]),
+            ),
+            (
+                "probes",
+                JsonValue::Array(vec![JsonValue::obj(vec![
+                    ("id", JsonValue::str_val("cross.latency_percentiles")),
+                    ("observed", JsonValue::str_val("MEASURED")),
+                    ("verdict", JsonValue::str_val("PASS")),
+                    (
+                        "metrics",
+                        JsonValue::obj(vec![("p95_us", JsonValue::Int(p95))]),
+                    ),
+                ])]),
+            ),
+            ("profiles", JsonValue::Array(vec![])),
+        ])
+    };
+
+    // Tiny microsecond jitter (5us -> 60us) MUST NOT count as a regression
+    let ok_diff = diff_reports(&make(5), &make(60));
+    assert_eq!(ok_diff.regressions, 0);
+
+    // Severe stall (5us -> 25000us = 25ms) MUST be flagged as a latency regression
+    let bad_diff = diff_reports(&make(5), &make(25_000));
+    assert_eq!(bad_diff.regressions, 1);
+    assert!(bad_diff.rendered.contains("lock p95 latency 5us -> 25000us"));
+}
