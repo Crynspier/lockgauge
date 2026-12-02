@@ -1,0 +1,6 @@
+/target
+.lockgauge-*
+*.html
+*.json
+.DS_Store
+Thumbs.db

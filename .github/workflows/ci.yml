@@ -1,0 +1,33 @@
+name: LockGauge CI & Cross-OS Verification
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Strict clippy check
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit, fault-injection, and end-to-end integration tests
+        run: cargo test -- --nocapture
+      - name: Build optimized release binary
+        run: cargo build --release
+      - name: Run live LockGauge probe & check gate
+        shell: bash
+        run: |
+          BIN=./target/release/lockgauge
+          if [ -f ./target/release/lockgauge.exe ]; then BIN=./target/release/lockgauge.exe; fi
+          mkdir -p /tmp/lockgauge-ci
+          "$BIN" probe /tmp/lockgauge-ci --json-out /tmp/lockgauge-ci/report.json
+          "$BIN" check /tmp/lockgauge-ci --profile sqlite-rollback
+          "$BIN" check /tmp/lockgauge-ci --profile sqlite-wal
+          "$BIN" report /tmp/lockgauge-ci/report.json --html /tmp/lockgauge-ci/matrix.html
+          ls -lh "$BIN"
